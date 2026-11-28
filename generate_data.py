@@ -39,7 +39,11 @@ QUESTION_PROMPT = """医療Q&Aの学習データを作っています。次の�
 - 1つの質問は1〜4文。具体的な状況（年齢、症状の経過、薬の名前など）を含めてよい
 - 個人を特定できる情報は入れない
 
-出力は JSON の文字列配列だけにしてください。例: ["質問1", "質問2"]"""
+出力形式: 各質問の先頭に「Q:」を付け、質問と質問の間は空行で区切ってください。前置き・番号・解説・回答は書かないでください。"""
+
+# 回答の形式は system だけだと守られにくいので、ユーザー発話の末尾にも付ける
+ANSWER_RULES = "（回答の条件：結論を最初に書き、全体で300〜500字程度。見出し・表・太字・区切り線は使わず、段落の文章で書く）"
+EXAM_RULES = "（回答の条件：1行目に「正解: x」と書き、続けて300〜500字程度で解説する。見出し・表・太字は使わない）"
 
 JUDGE_PROMPT = """次の医療Q&Aの回答を採点してください。
 
@@ -102,12 +106,39 @@ def parse_json_array(text):
     if m:
         try:
             arr = json.loads(m.group(0))
-            return [str(x).strip() for x in arr if str(x).strip()]
+            out = []
+            for x in arr:
+                if isinstance(x, dict):  # {"問題":..., "選択肢":[...]} のような形で返ってきた場合
+                    x = "\n".join(str(v) if not isinstance(v, list) else "\n".join(map(str, v)) for v in x.values())
+                x = str(x).strip()
+                if x:
+                    out.append(x)
+            return out
         except json.JSONDecodeError:
             pass
     # 失敗したら行単位で拾う
     lines = [re.sub(r'^[\s\-\d\.\)「"]+|[」",]+$', "", l).strip() for l in text.splitlines()]
     return [l for l in lines if len(l) >= 10]
+
+
+def parse_questions(text):
+    """「Q:」区切りの出力から質問を取り出す。うまくいかなければ JSON 配列として読む。"""
+    text = strip_think(text)
+    parts = re.split(r"(?m)^\s*(?:Q|Ｑ|質問)\s*\d*\s*[:：.．]\s*", text)
+    qs = [p.strip().strip("「」\"") for p in parts[1:]]
+    qs = [q for q in qs if len(q) >= 10]
+    if qs:
+        return qs
+    return parse_json_array(text)
+
+
+def clean_markdown(text):
+    """太字・見出し記号・区切り線を外して平文に近づける。"""
+    text = text.replace("**", "").replace("__", "")
+    text = re.sub(r"(?m)^\s*#{1,6}\s*", "", text)
+    text = re.sub(r"(?m)^\s*(-{3,}|\*{3,}|_{3,})\s*$\n?", "", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 def parse_json_object(text):
@@ -228,7 +259,7 @@ def stage_questions(t, args, paths):
         outs = t.generate(convs, temperature=0.9, max_tokens=1024)
         rows = []
         for s, (text, _) in zip(chunk, outs):
-            qs = parse_json_array(text)[: s["n"]]
+            qs = parse_questions(text)[: s["n"]]
             for k, q in enumerate(qs):
                 rows.append({"id": f"{s['seed_id']}-{k}", "seed_id": s["seed_id"], "category": s["category"],
                              "department": s["department"], "persona": s["persona"], "question": q})
@@ -284,10 +315,13 @@ def stage_answers(t, args, paths):
     print(f"[answers] total {len(qs)} / done {len(done)} / todo {len(todo)}")
     for i in range(0, len(todo), args.chunk):
         chunk = todo[i:i + args.chunk]
-        convs = [[{"role": "system", "content": EXAM_SYSTEM if q["category"] == "exam" else ANSWER_SYSTEM},
-                  {"role": "user", "content": q["question"]}] for q in chunk]
+        convs = []
+        for q in chunk:
+            exam = q["category"] == "exam"
+            convs.append([{"role": "system", "content": EXAM_SYSTEM if exam else ANSWER_SYSTEM},
+                          {"role": "user", "content": q["question"] + "\n\n" + (EXAM_RULES if exam else ANSWER_RULES)}])
         outs = t.generate(convs, temperature=args.answer_temperature, max_tokens=args.answer_max_tokens)
-        rows = [dict(q, answer=strip_think(text), finish_reason=fr, raw_has_think="<think>" in text)
+        rows = [dict(q, answer=clean_markdown(strip_think(text)), finish_reason=fr, raw_has_think="<think>" in text)
                 for q, (text, fr) in zip(chunk, outs)]
         append_jsonl(paths["answers"], rows)
         print(f"[answers] {min(i + args.chunk, len(todo))}/{len(todo)}")
@@ -297,8 +331,10 @@ def rule_ok(r):
     a = r.get("answer", "")
     if r.get("finish_reason") != "stop":
         return False, "truncated"
-    if not (120 <= len(a) <= 1800):
+    if not (120 <= len(a) <= 1500):
         return False, "length"
+    if re.search(r"(?m)^\s*\|.*\|\s*$", a):
+        return False, "markdown_table"
     if japanese_ratio(a) < 0.6:
         return False, "not_japanese"
     if r["category"] == "exam" and not re.search(r"正解\s*[:：]\s*[a-eａ-ｅ]", a):
@@ -394,7 +430,7 @@ def main():
     p.add_argument("--max_model_len", type=int, default=4096)
     p.add_argument("--oversample", type=float, default=1.3, help="質問を何倍作るか")
     p.add_argument("--answer_temperature", type=float, default=0.4)
-    p.add_argument("--answer_max_tokens", type=int, default=768)
+    p.add_argument("--answer_max_tokens", type=int, default=1024)
     p.add_argument("--min_score", type=int, default=4)
     p.add_argument("--chunk", type=int, default=64, help="この件数ごとにドライブへ保存")
     p.add_argument("--seed", type=int, default=42)
