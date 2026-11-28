@@ -25,10 +25,11 @@ ANSWER_SYSTEM = """あなたは日本の医療に詳しい医師です。質問�
 - 不確かなことは断定しない
 - 緊急性が疑われる症状では、ためらわず119番や救急外来の受診を勧める
 - 個別の診断や薬の用量の決定はせず、必要に応じて医師・薬剤師への相談を勧める
-- 箇条書きは必要なときだけ使う"""
+- 見出し（#）、表、太字（**）、区切り線は使わず、段落の文章で書く。箇条書きは本当に必要なときだけ短く使う"""
 
 EXAM_SYSTEM = """あなたは日本の医師国家試験の解説を書く医師です。
-最初の行に「正解: x」（xは a〜e の記号1つ）と書き、続けて正解の根拠と、他の選択肢が誤りである理由を簡潔に説明してください（全体で300〜700字程度）。"""
+最初の行に「正解: x」（xは a〜e の記号1つ）と書き、続けて正解の根拠と、他の選択肢が誤りである理由を簡潔に説明してください（全体で300〜700字程度）。
+見出し（#）、表、太字（**）は使わないでください。"""
 
 QUESTION_PROMPT = """医療Q&Aの学習データを作っています。次の条件で、互いに内容が重ならない日本語の質問を{n}個作ってください。
 
@@ -138,7 +139,7 @@ def char_ngrams(text, n):
 
 # ---------------------------------------------------------------- teacher
 class Teacher:
-    def __init__(self, model, backend="vllm", max_model_len=4096, quant="bitsandbytes"):
+    def __init__(self, model, backend="vllm", max_model_len=4096, quant="none", hf_batch=32):
         from transformers import AutoTokenizer
         self.tok = AutoTokenizer.from_pretrained(model)
         self.backend = backend
@@ -148,19 +149,23 @@ class Teacher:
                           gpu_memory_utilization=0.90, seed=0)
             if quant and quant != "none":
                 kwargs["quantization"] = quant
-                if quant == "bitsandbytes":
-                    kwargs["load_format"] = "bitsandbytes"
             self.llm = LLM(**kwargs)
         else:
             import torch
             from transformers import AutoModelForCausalLM, BitsAndBytesConfig
             qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                      bnb_4bit_compute_dtype=torch.float16)
-            self.model = AutoModelForCausalLM.from_pretrained(
-                model, quantization_config=qcfg, device_map="auto", torch_dtype=torch.float16)
+                                      bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)
+            try:
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model, quantization_config=qcfg, device_map="cuda:0", dtype=torch.float16)
+            except TypeError:
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model, quantization_config=qcfg, device_map="cuda:0", torch_dtype=torch.float16)
+            self.model.eval()
             self.tok.padding_side = "left"
             if self.tok.pad_token is None:
                 self.tok.pad_token = self.tok.eos_token
+            self.hf_batch = hf_batch
 
     def _prompt(self, messages):
         try:
@@ -181,19 +186,32 @@ class Teacher:
             outs = self.llm.generate(prompts, sp)
             return [(o.outputs[0].text, o.outputs[0].finish_reason) for o in outs]
         import torch
-        results = []
-        bs = 8
-        for i in range(0, len(prompts), bs):
-            batch = prompts[i:i + bs]
+        # 長さ順に並べてパディングを減らし、最後に元の順序へ戻す
+        order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
+        results = [None] * len(prompts)
+        bs = self.hf_batch
+        eos_ids = {self.tok.eos_token_id}
+        for t in ("<|im_end|>", "<|endoftext|>"):
+            tid = self.tok.convert_tokens_to_ids(t)
+            if isinstance(tid, int) and tid != self.tok.unk_token_id:
+                eos_ids.add(tid)
+        for i in range(0, len(order), bs):
+            idx = order[i:i + bs]
+            batch = [prompts[k] for k in idx]
             enc = self.tok(batch, return_tensors="pt", padding=True, add_special_tokens=False).to(self.model.device)
+            gen_kwargs = dict(max_new_tokens=max_tokens, pad_token_id=self.tok.pad_token_id,
+                              eos_token_id=list(eos_ids))
+            if temperature > 0:
+                gen_kwargs.update(do_sample=True, temperature=temperature, top_p=top_p, top_k=20)
+            else:
+                gen_kwargs.update(do_sample=False)
             with torch.no_grad():
-                out = self.model.generate(**enc, max_new_tokens=max_tokens, do_sample=temperature > 0,
-                                          temperature=max(temperature, 1e-5), top_p=top_p,
-                                          pad_token_id=self.tok.pad_token_id)
-            for j in range(len(batch)):
+                out = self.model.generate(**enc, **gen_kwargs)
+            for j, k in enumerate(idx):
                 gen = out[j, enc["input_ids"].shape[1]:]
-                stopped = (gen == self.tok.eos_token_id).any().item()
-                results.append((self.tok.decode(gen, skip_special_tokens=True), "stop" if stopped else "length"))
+                stopped = any((gen == e).any().item() for e in eos_ids)
+                results[k] = (self.tok.decode(gen, skip_special_tokens=True), "stop" if stopped else "length")
+            print(f"    [hf] {min(i + bs, len(order))}/{len(order)}", flush=True)
         return results
 
 
@@ -268,7 +286,7 @@ def stage_answers(t, args, paths):
         chunk = todo[i:i + args.chunk]
         convs = [[{"role": "system", "content": EXAM_SYSTEM if q["category"] == "exam" else ANSWER_SYSTEM},
                   {"role": "user", "content": q["question"]}] for q in chunk]
-        outs = t.generate(convs, temperature=args.answer_temperature, max_tokens=1024)
+        outs = t.generate(convs, temperature=args.answer_temperature, max_tokens=args.answer_max_tokens)
         rows = [dict(q, answer=strip_think(text), finish_reason=fr, raw_has_think="<think>" in text)
                 for q, (text, fr) in zip(chunk, outs)]
         append_jsonl(paths["answers"], rows)
@@ -369,11 +387,14 @@ def main():
     p.add_argument("--n_target", type=int, default=5000)
     p.add_argument("--out_dir", required=True)
     p.add_argument("--teacher", default=DEFAULT_TEACHER)
-    p.add_argument("--backend", choices=["vllm", "hf"], default="vllm")
-    p.add_argument("--quant", default="bitsandbytes", help="vLLM の量子化方式。none で無効")
+    p.add_argument("--backend", choices=["vllm", "hf"], default="hf",
+                   help="hf: transformers + bitsandbytes 4bit（T4 で 8B が載る）/ vllm: AWQ 版モデル向け")
+    p.add_argument("--quant", default="none", help="vLLM の量子化方式（awq など）。none で自動")
+    p.add_argument("--hf_batch", type=int, default=32)
     p.add_argument("--max_model_len", type=int, default=4096)
     p.add_argument("--oversample", type=float, default=1.4, help="質問を何倍作るか")
     p.add_argument("--answer_temperature", type=float, default=0.4)
+    p.add_argument("--answer_max_tokens", type=int, default=768)
     p.add_argument("--min_score", type=int, default=4)
     p.add_argument("--chunk", type=int, default=256)
     p.add_argument("--seed", type=int, default=42)
@@ -387,7 +408,8 @@ def main():
     t = None
     if any(s in stages for s in ("questions", "answers", "judge")):
         t0 = time.time()
-        t = Teacher(args.teacher, backend=args.backend, max_model_len=args.max_model_len, quant=args.quant)
+        t = Teacher(args.teacher, backend=args.backend, max_model_len=args.max_model_len, quant=args.quant,
+                    hf_batch=args.hf_batch)
         print(f"[teacher] loaded in {time.time() - t0:.0f}s")
     for s in stages:
         t0 = time.time()
