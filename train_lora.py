@@ -110,8 +110,9 @@ def main():
     set_seed(args.seed)
     os.makedirs(args.out_dir, exist_ok=True)
 
-    bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-    fp16 = torch.cuda.is_available() and not bf16  # T4 は bf16 非対応 -> fp32 重み + fp16 混合精度
+    # T4（compute capability 7.5）は bf16 を高速に扱えない -> fp32 重み + fp16 混合精度
+    bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+    fp16 = torch.cuda.is_available() and not bf16
     print(f"[env] gpu={torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu'} bf16={bf16} fp16={fp16}")
 
     tok = AutoTokenizer.from_pretrained(args.base_model)
