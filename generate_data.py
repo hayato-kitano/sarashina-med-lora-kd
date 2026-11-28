@@ -170,14 +170,17 @@ def char_ngrams(text, n):
 
 # ---------------------------------------------------------------- teacher
 class Teacher:
-    def __init__(self, model, backend="vllm", max_model_len=4096, quant="none", hf_batch=32):
+    def __init__(self, model, backend="vllm", max_model_len=4096, quant="none", hf_batch=32, gpu_mem=0.92):
         from transformers import AutoTokenizer
         self.tok = AutoTokenizer.from_pretrained(model)
         self.backend = backend
         if backend == "vllm":
             from vllm import LLM
-            kwargs = dict(model=model, dtype="half", max_model_len=max_model_len,
-                          gpu_memory_utilization=0.90, seed=0)
+            import torch
+            # A100 以降は bf16、T4 などは fp16
+            dtype = "bfloat16" if torch.cuda.get_device_capability()[0] >= 8 else "half"
+            kwargs = dict(model=model, dtype=dtype, max_model_len=max_model_len,
+                          gpu_memory_utilization=gpu_mem, enable_prefix_caching=True, seed=0)
             if quant and quant != "none":
                 kwargs["quantization"] = quant
             self.llm = LLM(**kwargs)
@@ -443,7 +446,8 @@ def main():
     p.add_argument("--teacher", default=DEFAULT_TEACHER)
     p.add_argument("--backend", choices=["vllm", "hf"], default="hf",
                    help="hf: transformers + bitsandbytes 4bit（T4 で 8B が載る）/ vllm: AWQ 版モデル向け")
-    p.add_argument("--quant", default="none", help="vLLM の量子化方式（awq など）。none で自動")
+    p.add_argument("--quant", default="none", help="vLLM の量子化方式（fp8 / awq など）。none で無効")
+    p.add_argument("--gpu_mem", type=float, default=0.92, help="vLLM が使う GPU メモリの割合")
     p.add_argument("--hf_batch", type=int, default=24)
     p.add_argument("--max_model_len", type=int, default=4096)
     p.add_argument("--oversample", type=float, default=1.3, help="質問を何倍作るか")
@@ -463,7 +467,7 @@ def main():
     if any(s in stages for s in ("questions", "answers", "judge")):
         t0 = time.time()
         t = Teacher(args.teacher, backend=args.backend, max_model_len=args.max_model_len, quant=args.quant,
-                    hf_batch=args.hf_batch)
+                    hf_batch=args.hf_batch, gpu_mem=args.gpu_mem)
         print(f"[teacher] loaded in {time.time() - t0:.0f}s")
     for s in stages:
         t0 = time.time()
