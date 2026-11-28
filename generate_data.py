@@ -226,24 +226,42 @@ class Teacher:
             tid = self.tok.convert_tokens_to_ids(t)
             if isinstance(tid, int) and tid != self.tok.unk_token_id:
                 eos_ids.add(tid)
+        gen_kwargs = dict(max_new_tokens=max_tokens, pad_token_id=self.tok.pad_token_id,
+                          eos_token_id=list(eos_ids))
+        if temperature > 0:
+            gen_kwargs.update(do_sample=True, temperature=temperature, top_p=top_p, top_k=20)
+        else:
+            gen_kwargs.update(do_sample=False)
         for i in range(0, len(order), bs):
             idx = order[i:i + bs]
-            batch = [prompts[k] for k in idx]
-            enc = self.tok(batch, return_tensors="pt", padding=True, add_special_tokens=False).to(self.model.device)
-            gen_kwargs = dict(max_new_tokens=max_tokens, pad_token_id=self.tok.pad_token_id,
-                              eos_token_id=list(eos_ids))
-            if temperature > 0:
-                gen_kwargs.update(do_sample=True, temperature=temperature, top_p=top_p, top_k=20)
-            else:
-                gen_kwargs.update(do_sample=False)
-            with torch.no_grad():
-                out = self.model.generate(**enc, **gen_kwargs)
-            for j, k in enumerate(idx):
-                gen = out[j, enc["input_ids"].shape[1]:]
-                stopped = any((gen == e).any().item() for e in eos_ids)
-                results[k] = (self.tok.decode(gen, skip_special_tokens=True), "stop" if stopped else "length")
+            for k, r in zip(idx, self._hf_batch([prompts[k] for k in idx], gen_kwargs, eos_ids)):
+                results[k] = r
             print(f"    [hf] {min(i + bs, len(order))}/{len(order)}", flush=True)
         return results
+
+
+    def _hf_batch(self, batch, gen_kwargs, eos_ids):
+        """1バッチ生成。GPU メモリが足りなければ半分に割って再試行する。"""
+        import torch
+        try:
+            enc = self.tok(batch, return_tensors="pt", padding=True, add_special_tokens=False).to(self.model.device)
+            with torch.no_grad():
+                out = self.model.generate(**enc, **gen_kwargs)
+        except torch.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            if len(batch) == 1:
+                return [("", "oom")]
+            h = len(batch) // 2
+            print(f"    [hf] OOM -> split {len(batch)} into {h}+{len(batch) - h}", flush=True)
+            return self._hf_batch(batch[:h], gen_kwargs, eos_ids) + self._hf_batch(batch[h:], gen_kwargs, eos_ids)
+        res = []
+        for j in range(len(batch)):
+            gen = out[j, enc["input_ids"].shape[1]:]
+            stopped = any((gen == e).any().item() for e in eos_ids)
+            res.append((self.tok.decode(gen, skip_special_tokens=True), "stop" if stopped else "length"))
+        del out, enc
+        torch.cuda.empty_cache()
+        return res
 
 
 # ---------------------------------------------------------------- stages
@@ -426,7 +444,7 @@ def main():
     p.add_argument("--backend", choices=["vllm", "hf"], default="hf",
                    help="hf: transformers + bitsandbytes 4bit（T4 で 8B が載る）/ vllm: AWQ 版モデル向け")
     p.add_argument("--quant", default="none", help="vLLM の量子化方式（awq など）。none で自動")
-    p.add_argument("--hf_batch", type=int, default=32)
+    p.add_argument("--hf_batch", type=int, default=24)
     p.add_argument("--max_model_len", type=int, default=4096)
     p.add_argument("--oversample", type=float, default=1.3, help="質問を何倍作るか")
     p.add_argument("--answer_temperature", type=float, default=0.4)
