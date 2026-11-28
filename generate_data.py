@@ -324,7 +324,7 @@ def stage_judge(t, args, paths):
                 idx.append(len(rows) - 1)
                 convs.append([{"role": "user", "content": JUDGE_PROMPT.format(question=a["question"], answer=a["answer"])}])
         if convs:
-            outs = t.generate(convs, temperature=0.0, max_tokens=256)
+            outs = t.generate(convs, temperature=0.0, max_tokens=96)
             for j, (text, _) in zip(idx, outs):
                 rows[j]["judge"] = parse_json_object(text)
         append_jsonl(paths["judged"], rows)
@@ -392,11 +392,11 @@ def main():
     p.add_argument("--quant", default="none", help="vLLM の量子化方式（awq など）。none で自動")
     p.add_argument("--hf_batch", type=int, default=32)
     p.add_argument("--max_model_len", type=int, default=4096)
-    p.add_argument("--oversample", type=float, default=1.4, help="質問を何倍作るか")
+    p.add_argument("--oversample", type=float, default=1.3, help="質問を何倍作るか")
     p.add_argument("--answer_temperature", type=float, default=0.4)
     p.add_argument("--answer_max_tokens", type=int, default=768)
     p.add_argument("--min_score", type=int, default=4)
-    p.add_argument("--chunk", type=int, default=256)
+    p.add_argument("--chunk", type=int, default=64, help="この件数ごとにドライブへ保存")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--igakuqa_dir", default="")
     p.add_argument("--stages", default="questions,dedup,answers,judge,export")
